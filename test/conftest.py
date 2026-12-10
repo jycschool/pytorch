@@ -169,6 +169,8 @@ class NodeidFilePlugin:
             self.nodeids = {line.strip() for line in f if line.strip()}
 
     def pytest_collection_modifyitems(self, config: Config, items: list[Any]) -> None:
+        if not items:
+            return
         selected = [item for item in items if item.nodeid in self.nodeids]
         if not selected:
             # An empty selection would exit 5, which run_test.py treats as success.

@@ -1247,7 +1247,7 @@ def parse_cmd_line_args():
     parser.add_argument('--import-slow-tests', type=str, nargs='?', const=DEFAULT_SLOW_TESTS_FILE)
     parser.add_argument('--import-disabled-tests', type=str, nargs='?', const=DEFAULT_DISABLED_TESTS_FILE)
     parser.add_argument('--rerun-disabled-tests', action='store_true')
-    parser.add_argument('--pytest-single-test', type=str, nargs=1)
+    parser.add_argument('--pytest-single-test', type=str, action='append')
     parser.add_argument('--showlocals', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--hw-classification', nargs='+', choices=[e.name for e in HardwareClassification], type=str.upper, default=None)
 
@@ -1298,10 +1298,77 @@ def parse_cmd_line_args():
     set_rng_seed()
 
 
-def wait_for_process(p, timeout=None):
+class _WaitSigTerm(BaseException):
+    pass
+
+
+def _terminate_child_group(p, send_sigint: bool = True) -> None:
+    if os.name == "posix":
+        if send_sigint:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(p.pid, signal.SIGINT)
+            if hasattr(os, "waitid"):
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    try:
+                        if (
+                            os.waitid(
+                                os.P_PID,
+                                p.pid,
+                                os.WEXITED | os.WNOWAIT | os.WNOHANG,
+                            )
+                            is not None
+                        ):
+                            break
+                    except ChildProcessError:
+                        break
+                    time.sleep(0.05)
+            else:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    p.wait(timeout=5)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGKILL)
+        return
+    if send_sigint:
+        p.send_signal(signal.SIGINT)
+        try:
+            p.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    p.kill()
+
+
+def wait_for_process(p, timeout=None, kill_group=False):
+    prev_sigterm = None
+    if (
+        kill_group
+        and os.name == "posix"
+        and threading.current_thread() is threading.main_thread()
+        and signal.getsignal(signal.SIGTERM) != signal.SIG_IGN
+    ):
+
+        def _on_sigterm(signum, frame):
+            raise _WaitSigTerm
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         return p.wait(timeout=timeout)
+    except _WaitSigTerm:
+        _terminate_child_group(p, send_sigint=True)
+        p.wait()
+        handler, prev_sigterm = prev_sigterm, None
+        if handler is not None:
+            signal.signal(signal.SIGTERM, handler)
+        if callable(handler):
+            handler(signal.SIGTERM, None)
+        else:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return -signal.SIGTERM
     except KeyboardInterrupt:
+        if kill_group:
+            _terminate_child_group(p, send_sigint=True)
+            raise
         # Give `p` a chance to handle KeyboardInterrupt. Without this,
         # `pytest` can't print errors it collected so far upon KeyboardInterrupt.
         exit_status = p.wait(timeout=5)
@@ -1311,24 +1378,41 @@ def wait_for_process(p, timeout=None):
             p.kill()
             raise
     except subprocess.TimeoutExpired:
-        # send SIGINT to give pytest a chance to make xml
-        p.send_signal(signal.SIGINT)
-        try:
-            p.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            # Still alive after the grace period; the finally's wait() would hang.
-            p.kill()
+        if kill_group:
+            _terminate_child_group(p, send_sigint=True)
+        else:
+            # send SIGINT to give pytest a chance to make xml
+            p.send_signal(signal.SIGINT)
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                # Still alive after the grace period; the finally's wait() would hang.
+                p.kill()
         # Re-raised even when pytest exits in the grace period, so the caller sees
         # a timeout (retry_shell's 124), not the interrupted run's exit code.
         raise
     except:
-        p.kill()
+        if kill_group:
+            _terminate_child_group(p, send_sigint=False)
+        else:
+            p.kill()
         raise
     finally:
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
         # Always call p.wait() to ensure exit
         p.wait()
 
-def shell(command, cwd=None, env=None, stdout=None, stderr=None, timeout=None):
+
+def shell(
+    command,
+    cwd=None,
+    env=None,
+    stdout=None,
+    stderr=None,
+    timeout=None,
+    start_new_session=False,
+):
     sys.stdout.flush()
     sys.stderr.flush()
     # The following cool snippet is copied from Py3 core library subprocess.call
@@ -1340,8 +1424,18 @@ def shell(command, cwd=None, env=None, stdout=None, stderr=None, timeout=None):
     # https://github.com/python/cpython/blob/71b6c1af727fbe13525fb734568057d78cea33f3/Lib/subprocess.py#L309-L323
     if isinstance(command, str):
         raise AssertionError("Command to shell should be a list or tuple of tokens")
-    p = subprocess.Popen(command, universal_newlines=True, cwd=cwd, env=env, stdout=stdout, stderr=stderr)
-    return wait_for_process(p, timeout=timeout)
+    use_group = start_new_session and os.name == "posix"
+    popen_kwargs: dict[str, Any] = {
+        "universal_newlines": True,
+        "cwd": cwd,
+        "env": env,
+        "stdout": stdout,
+        "stderr": stderr,
+    }
+    if use_group:
+        popen_kwargs["start_new_session"] = True
+    p = subprocess.Popen(command, **popen_kwargs)
+    return wait_for_process(p, timeout=timeout, kill_group=use_group)
 
 
 def retry_shell(
@@ -1354,6 +1448,8 @@ def retry_shell(
     retries=1,
     was_rerun=False,
     label="",
+    retry_on_timeout=True,
+    start_new_session=False,
 ) -> tuple[int, bool]:
     # Returns exicode + whether it was rerun
     if not (retries >= 0):
@@ -1362,7 +1458,13 @@ def retry_shell(
         )
     try:
         exit_code = shell(
-            command, cwd=cwd, env=env, stdout=stdout, stderr=stderr, timeout=timeout
+            command,
+            cwd=cwd,
+            env=env,
+            stdout=stdout,
+            stderr=stderr,
+            timeout=timeout,
+            start_new_session=start_new_session,
         )
         if exit_code == 0 or retries == 0:
             return exit_code, was_rerun
@@ -1372,7 +1474,7 @@ def retry_shell(
             flush=True,
         )
     except subprocess.TimeoutExpired:
-        if retries == 0:
+        if retries == 0 or not retry_on_timeout:
             # NB: the "Command took >Nmin, returning 124" prefix is load
             # bearing -- the CI log classifier matches on it, so only ever
             # append here. The label names what timed out, so that timeouts
@@ -1400,6 +1502,8 @@ def retry_shell(
         retries=retries - 1,
         was_rerun=True,
         label=label,
+        retry_on_timeout=retry_on_timeout,
+        start_new_session=start_new_session,
     )
 
 
@@ -1493,8 +1597,9 @@ def get_pytest_test_cases(argv: list[str]) -> list[str]:
 
     test_collector_plugin = TestCollectorPlugin()
     import pytest
+    args = PYTEST_SINGLE_TEST + argv[1:] if PYTEST_SINGLE_TEST else argv
     pytest.main(
-        [arg for arg in argv if arg != '-vv'] + ['--collect-only', '-qq', '--use-main-module'],
+        [arg for arg in args if arg != '-vv'] + ['--collect-only', '-qq', '--use-main-module'],
         plugins=[test_collector_plugin]
     )
     return test_collector_plugin.tests
@@ -1648,31 +1753,104 @@ def _run_tests(argv=None):
             [case.id().split('.', 1)[1] for case in discover_test_cases_recursively(suite)]
         )
 
+        # Locate or create the stepcurrent cache dir so torchci reports can record
+        # a timed-out or crashed subprocess test.
+        stepcurrent_key = None
+        custom_cache_dir = None
+        i = 1
+        while i < len(argv):
+            arg = argv[i]
+            if arg in ("--sc", "--scs", "--rs") and i + 1 < len(argv):
+                stepcurrent_key = argv[i + 1]
+                i += 2
+            elif arg.startswith(("--sc=", "--scs=", "--rs=")):
+                stepcurrent_key = arg.split("=", 1)[1]
+                i += 1
+            elif arg == "-o" and i + 1 < len(argv):
+                if argv[i + 1].startswith("cache_dir="):
+                    custom_cache_dir = Path(argv[i + 1].split("=", 1)[1])
+                i += 2
+            elif arg.startswith("-ocache_dir="):
+                custom_cache_dir = Path(arg.split("=", 1)[1])
+                i += 1
+            else:
+                i += 1
+        own_stepcurrent_key = False
+        if TEST_SAVE_TORCHCI_REPORTS and USE_PYTEST and stepcurrent_key is None:
+            stepcurrent_key = f"subproc_{os.getpid()}_{os.urandom(4).hex()}"
+            other_args.append(f"--sc={stepcurrent_key}")
+            own_stepcurrent_key = True
+        cache_dir = None
+        if TEST_SAVE_TORCHCI_REPORTS and USE_PYTEST and stepcurrent_key is not None:
+            if custom_cache_dir is not None:
+                cache_root = custom_cache_dir
+            else:
+                script_dir = Path(argv[0]).resolve().parent
+                roots = [script_dir, *script_dir.parents, Path.cwd(), *Path.cwd().parents]
+                root = next(
+                    (p for p in roots if (p / "pytest.ini").is_file()),
+                    next(
+                        (p for p in roots if (p / ".pytest_cache").is_dir()),
+                        Path.cwd(),
+                    ),
+                )
+                cache_root = root / ".pytest_cache"
+            cache_dir = cache_root / "v" / "cache" / "stepcurrent" / stepcurrent_key
+
         failed_tests = []
 
-        for test_case_full_name in test_cases:
+        try:
+            for test_case_full_name in test_cases:
+                cmd = (
+                    [sys.executable] + [argv[0]] + other_args + argv[1:] +
+                    (["--pytest-single-test"] if USE_PYTEST else []) +
+                    [test_case_full_name]
+                )
+                string_cmd = " ".join(cmd)
 
-            cmd = (
-                [sys.executable] + [argv[0]] + other_args + argv[1:] +
-                (["--pytest-single-test"] if USE_PYTEST else []) +
-                [test_case_full_name]
-            )
-            string_cmd = " ".join(cmd)
+                subproc_timeout = int(os.environ.get("PYTORCH_TEST_TIMEOUT", 15 * 60))
+                timeout = None if RERUN_DISABLED_TESTS else subproc_timeout
 
-            timeout = None if RERUN_DISABLED_TESTS else 15 * 60
+                exitcode, _ = retry_shell(
+                    cmd,
+                    timeout=timeout,
+                    retries=0 if RERUN_DISABLED_TESTS else 1,
+                    retry_on_timeout="PYTORCH_TEST_TIMEOUT" not in os.environ,
+                    start_new_session=True,
+                )
 
-            exitcode, _ = retry_shell(cmd, timeout=timeout, retries=0 if RERUN_DISABLED_TESTS else 1)
+                if exitcode != 0:
+                    if cache_dir is not None:
+                        with contextlib.suppress(Exception):
+                            from torch.testing._internal.torchci import plugin
 
-            if exitcode != 0:
-                # This is sort of hacky, but add on relevant env variables for distributed tests.
-                if 'TestDistBackendWithSpawn' in test_case_full_name:
-                    backend = os.environ.get("BACKEND", "")
-                    world_size = os.environ.get("WORLD_SIZE", "")
-                    env_prefix = f"BACKEND={backend} WORLD_SIZE={world_size}"
-                    string_cmd = env_prefix + " " + string_cmd
-                # Log the command to reproduce the failure.
-                print(f"Test exited with non-zero exitcode {exitcode}. Command to reproduce: {string_cmd}")
-                failed_tests.append(test_case_full_name)
+                            inflight = plugin.take_inflight(cache_dir)
+                            if inflight is not None and exitcode not in (2, 3, 4):
+                                if exitcode == 124:
+                                    limit = (
+                                        f" after {timeout // 60}min"
+                                        if timeout and timeout >= 60
+                                        else (f" after {timeout}s" if timeout else "")
+                                    )
+                                    plugin.append_run(
+                                        inflight, "timed_out", f"timed out{limit}"
+                                    )
+                                else:
+                                    plugin.append_run(
+                                        inflight, "crashed", f"exit code {exitcode}"
+                                    )
+                    # This is sort of hacky, but add on relevant env variables for distributed tests.
+                    if 'TestDistBackendWithSpawn' in test_case_full_name:
+                        backend = os.environ.get("BACKEND", "")
+                        world_size = os.environ.get("WORLD_SIZE", "")
+                        env_prefix = f"BACKEND={backend} WORLD_SIZE={world_size}"
+                        string_cmd = env_prefix + " " + string_cmd
+                    # Log the command to reproduce the failure.
+                    print(f"Test exited with non-zero exitcode {exitcode}. Command to reproduce: {string_cmd}")
+                    failed_tests.append(test_case_full_name)
+        finally:
+            if own_stepcurrent_key and cache_dir is not None:
+                shutil.rmtree(cache_dir, ignore_errors=True)
 
         if len(failed_tests) != 0:
             raise AssertionError(
